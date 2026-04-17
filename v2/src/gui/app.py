@@ -44,12 +44,19 @@ class _SolveWorker(QObject):
         try:
             p = self._params
             alpha = flux_quantum_alpha(p.B_tesla, p.a_nm)
+            t_meV = hopping_energy_meV(p.m_star, p.a_nm)
+            # Convert per-site gate potential (meV) -> units of t.
+            gate_meV = self._grid.effective_on_site_meV()
+            on_site_t = gate_meV / t_meV if t_meV != 0 else None
+            if on_site_t is not None and not np.any(on_site_t):
+                on_site_t = None  # stay on the zero-gate fast path
             t0 = time.perf_counter()
-            H = build_hamiltonian(self._grid, gauge=p.gauge, alpha=alpha)
+            H = build_hamiltonian(
+                self._grid, gauge=p.gauge, alpha=alpha, on_site_t=on_site_t
+            )
             if H.shape[0] == 0:
                 raise ValueError("No allowed sites: erase some walls first.")
             k = min(p.n_eigen, H.shape[0])
-            t_meV = hopping_energy_meV(p.m_star, p.a_nm)
             result = solve(H, self._grid, k=k, t_meV=t_meV)
             elapsed = time.perf_counter() - t0
             self.finished.emit(result, elapsed, int(H.nnz))
@@ -106,6 +113,10 @@ class MainWindow(QMainWindow):
         self._controls.tool_changed.connect(self._canvas.set_tool)
         self._controls.fill_exterior_requested.connect(self._canvas.fill_exterior)
         self._controls.brush_size_changed.connect(self._canvas.set_brush_size)
+        self._controls.gate_voltage_changed.connect(self._canvas.set_gate_voltage)
+        self._controls.clear_gate_requested.connect(self._canvas.clear_gate)
+        # Seed the canvas with the spinbox's initial value.
+        self._canvas.set_gate_voltage(self._controls.gate_voltage_meV())
 
         self._worker: _SolveWorker | None = None
         self._worker_thread: QThread | None = None

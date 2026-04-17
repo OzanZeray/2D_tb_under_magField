@@ -51,9 +51,11 @@ class ControlPanel(QWidget):
     invert_requested = pyqtSignal()
     load_mask_requested = pyqtSignal()
     save_mask_requested = pyqtSignal()
-    tool_changed = pyqtSignal(str)         # emits "pencil" or "fill"
+    tool_changed = pyqtSignal(str)         # emits "pencil", "fill" or "gate"
     fill_exterior_requested = pyqtSignal()
     brush_size_changed = pyqtSignal(int)   # emits brush side length (odd, >= 1)
+    gate_voltage_changed = pyqtSignal(float)  # emits current gate pen value (meV)
+    clear_gate_requested = pyqtSignal()
 
     def __init__(self, initial_a_nm: float = DEFAULT_A_NM, parent: QWidget | None = None):
         super().__init__(parent)
@@ -72,6 +74,13 @@ class ControlPanel(QWidget):
             "Flood fill: left-click fills connected region with walls,\n"
             "right-click fills connected region with empty."
         )
+        self._btn_gate = QPushButton("Gate", self)
+        self._btn_gate.setCheckable(True)
+        self._btn_gate.setToolTip(
+            "Paint a finite on-site potential (not an infinite wall).\n"
+            "Left-drag paints with the current gate voltage; right-drag erases to 0.\n"
+            "Red overlay = barrier (V > 0), blue overlay = well (V < 0)."
+        )
 
         self._btn_fill_outside = QPushButton("Fill outside", self)
         self._btn_fill_outside.setToolTip(
@@ -87,6 +96,26 @@ class ControlPanel(QWidget):
         tool_row = QHBoxLayout()
         tool_row.addWidget(self._btn_pencil)
         tool_row.addWidget(self._btn_fill)
+        tool_row.addWidget(self._btn_gate)
+
+        # Gate-voltage spinbox: value the gate tool paints, in meV.
+        self._gate_V = QDoubleSpinBox(self)
+        self._gate_V.setRange(-10000.0, 10000.0)
+        self._gate_V.setDecimals(3)
+        self._gate_V.setSingleStep(1.0)
+        self._gate_V.setValue(10.0)
+        self._gate_V.setSuffix(" meV")
+        self._gate_V.setToolTip(
+            "Gate potential painted by the Gate tool (meV).\n"
+            "Positive = barrier (electrons repelled), negative = well."
+        )
+        self._btn_clear_gate = QPushButton("Clear gate", self)
+        self._btn_clear_gate.setToolTip("Zero the gate voltage on every pixel.")
+
+        gate_row = QHBoxLayout()
+        gate_row.addWidget(QLabel("Gate V:"))
+        gate_row.addWidget(self._gate_V)
+        gate_row.addWidget(self._btn_clear_gate)
 
         self._brush = QSpinBox(self)
         self._brush.setRange(1, 41)
@@ -113,6 +142,7 @@ class ControlPanel(QWidget):
         dl.addWidget(QLabel("Tool:"))
         dl.addLayout(tool_row)
         dl.addLayout(brush_row)
+        dl.addLayout(gate_row)
         dl.addLayout(row_ext)
         dl.addLayout(row1)
         dl.addLayout(row2)
@@ -184,8 +214,13 @@ class ControlPanel(QWidget):
         self._btn_solve.clicked.connect(self._emit_solve)
         self._btn_pencil.clicked.connect(lambda: self._set_tool("pencil"))
         self._btn_fill.clicked.connect(lambda: self._set_tool("fill"))
+        self._btn_gate.clicked.connect(lambda: self._set_tool("gate"))
         self._btn_fill_outside.clicked.connect(self.fill_exterior_requested.emit)
         self._brush.valueChanged.connect(self._on_brush_changed)
+        self._gate_V.valueChanged.connect(
+            lambda v: self.gate_voltage_changed.emit(float(v))
+        )
+        self._btn_clear_gate.clicked.connect(self.clear_gate_requested.emit)
 
         for w in (self._B, self._a, self._m):
             w.valueChanged.connect(self._refresh_derived)
@@ -228,7 +263,11 @@ class ControlPanel(QWidget):
     def _set_tool(self, tool: str) -> None:
         self._btn_pencil.setChecked(tool == "pencil")
         self._btn_fill.setChecked(tool == "fill")
+        self._btn_gate.setChecked(tool == "gate")
         self.tool_changed.emit(tool)
+
+    def gate_voltage_meV(self) -> float:
+        return float(self._gate_V.value())
 
     def _on_brush_changed(self, value: int) -> None:
         # Enforce odd values: if user typed/arrowed to an even, bump up by one.

@@ -61,6 +61,7 @@ def build_hamiltonian(
     gauge: str = "landau_x",
     alpha: float = 0.0,
     dtype: Literal["complex128", "float64"] = "complex128",
+    on_site_t: np.ndarray | None = None,
 ) -> sp.csr_matrix:
     """Return the site-basis Hamiltonian as a sparse CSR matrix in units of t.
 
@@ -76,6 +77,12 @@ def build_hamiltonian(
     dtype : str
         ``"complex128"`` (default) or ``"float64"``. Float is only correct when
         ``alpha == 0``; the builder raises otherwise.
+    on_site_t : np.ndarray, optional
+        Extra per-site on-site energy, already in UNITS OF t, as a 1-D array
+        of length ``grid.allowed_count()`` ordered to match
+        ``grid.site_index_map``. Added to the default ``4 t`` diagonal. Use
+        this to add a gate-potential landscape. ``None`` (default) is
+        equivalent to all zeros.
 
     Returns
     -------
@@ -99,9 +106,16 @@ def build_hamiltonian(
     idx = np.full((Nx, Ny), -1, dtype=np.int64)
     idx[allowed] = np.arange(N, dtype=np.int64)
 
-    # On-site 4t on the diagonal.
+    # On-site 4t on the diagonal, plus optional per-site gate potential.
     diag_rows = np.arange(N, dtype=np.int64)
     diag_vals = np.full(N, 4.0, dtype=np_dtype)
+    if on_site_t is not None:
+        extra = np.asarray(on_site_t, dtype=np.float64).ravel()
+        if extra.shape != (N,):
+            raise ValueError(
+                f"on_site_t shape {extra.shape} does not match allowed_count {N}"
+            )
+        diag_vals = diag_vals + extra.astype(np_dtype)
 
     # +x bonds: (ix, iy) -> (ix+1, iy) where both endpoints are allowed.
     mask_x = allowed[:-1, :] & allowed[1:, :]

@@ -1,10 +1,12 @@
-"""Grid + wall-mask model.
+"""Grid + wall-mask + gate-potential model.
 
 Coordinate convention:
     - ``ix`` is the column index, range [0, Nx)  -> physical x = ix * a
     - ``iy`` is the row    index, range [0, Ny)  -> physical y = iy * a
     - ``mask[ix, iy] == True`` marks a wall (forbidden site, V = infinity).
     - Allowed sites (``mask == False``) form the Hilbert-space basis.
+    - ``gate_V[ix, iy]`` is a finite on-site energy in meV, applied only to
+      allowed sites. Wall always wins over gate.
 
 The class is deliberately UI-agnostic: it just holds the lattice data and
 produces the site/index maps the Hamiltonian builder needs.
@@ -27,6 +29,10 @@ class GridModel:
         self.Ny = int(Ny)
         self.a_nm = float(a_nm)
         self.mask = np.zeros((self.Nx, self.Ny), dtype=bool)
+        # Per-pixel on-site potential in meV. Default 0 everywhere. Only has
+        # an effect where mask == False (walls remove the site from the basis
+        # entirely).
+        self.gate_V = np.zeros((self.Nx, self.Ny), dtype=np.float64)
 
     # ------------------------------------------------------------------ mask I/O
     def set_wall(self, ix: int, iy: int, value: bool = True) -> None:
@@ -115,6 +121,62 @@ class GridModel:
                 f"mask shape {mask.shape} does not match grid ({self.Nx}, {self.Ny})"
             )
         self.mask = mask.copy()
+
+    # ------------------------------------------------------------------ gate I/O
+    def set_gate(self, ix: int, iy: int, voltage_meV: float) -> None:
+        """Set gate potential (meV) at a single pixel. No-op if out of bounds."""
+        if 0 <= ix < self.Nx and 0 <= iy < self.Ny:
+            self.gate_V[ix, iy] = float(voltage_meV)
+
+    def clear_gate(self) -> None:
+        self.gate_V[:] = 0.0
+
+    def paint_gate_brush(
+        self, ix: int, iy: int, voltage_meV: float, size: int = 1
+    ) -> int:
+        """Paint a brush of gate voltage centred on (ix, iy).
+
+        ``size`` is the side length of the square brush in pixels (must be
+        odd and >= 1). Pixels outside the grid are skipped. Walled pixels
+        receive the value in their ``gate_V`` slot too (harmless — the
+        Hamiltonian builder ignores gate on walls), which keeps the state
+        round-trip clean if the user later erases walls.
+
+        Returns the number of pixels whose ``gate_V`` changed.
+        """
+        size = max(1, int(size))
+        if size % 2 == 0:
+            size += 1
+        r = (size - 1) // 2
+        target = float(voltage_meV)
+        changed = 0
+        for dix in range(-r, r + 1):
+            cx = ix + dix
+            if cx < 0 or cx >= self.Nx:
+                continue
+            for diy in range(-r, r + 1):
+                cy = iy + diy
+                if cy < 0 or cy >= self.Ny:
+                    continue
+                if self.gate_V[cx, cy] != target:
+                    self.gate_V[cx, cy] = target
+                    changed += 1
+        return changed
+
+    def load_gate(self, gate: np.ndarray) -> None:
+        gate = np.asarray(gate, dtype=np.float64)
+        if gate.shape != (self.Nx, self.Ny):
+            raise ValueError(
+                f"gate shape {gate.shape} does not match grid ({self.Nx}, {self.Ny})"
+            )
+        self.gate_V = gate.copy()
+
+    def effective_on_site_meV(self) -> np.ndarray:
+        """Return the per-allowed-site gate potential as a 1D array (meV),
+        ordered to match ``site_index_map``. Suitable for passing to the
+        Hamiltonian builder after division by ``t`` (meV)."""
+        allowed = ~self.mask
+        return self.gate_V[allowed].astype(np.float64)
 
     # ----------------------------------------------------------------- indexing
     def allowed_count(self) -> int:

@@ -21,13 +21,26 @@ python main.py
 pytest -q
 ```
 
-## [`v2/`](v2/) — work in progress
+## [`v2/`](v2/) — gate tool + optimized canvas
 
-Seeded as a byte-identical copy of `v1/`. New features will be developed
-here without affecting the baseline.
+Adds a third drawing tool ("Gate") that paints a finite on-site potential
+(meV) onto pixels as a semi-transparent red/blue overlay. Also switches the
+canvas to a cached `QImage` renderer so painting large grids stays smooth.
+107 tests passing.
 
 ```bash
 cd v2
+pip install -r requirements.txt
+python main.py
+```
+
+## [`v3/`](v3/) — work in progress
+
+Seeded as a byte-identical copy of `v2/`. New features will be developed
+here without affecting v2.
+
+```bash
+cd v3
 pip install -r requirements.txt
 python main.py
 ```

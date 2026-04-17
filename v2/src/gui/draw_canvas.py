@@ -13,9 +13,11 @@ Coordinate convention inside the widget:
 
 from __future__ import annotations
 
+import numpy as np
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
+    QImage,
     QMouseEvent,
     QPainter,
     QPaintEvent,
@@ -27,20 +29,27 @@ from PyQt5.QtWidgets import QSizePolicy, QWidget
 from ..config import DEFAULT_PIXEL_PX, EMPTY_COLOUR, GRID_LINE_COLOUR, WALL_COLOUR
 from ..model.grid_model import GridModel
 
+# Below this on-screen cell size we stop drawing the per-cell grid lines —
+# they become visual noise and dominate paint cost on big grids.
+_GRID_LINE_MIN_PX = 4.0
+
 
 class DrawCanvas(QWidget):
-    """Interactive canvas for painting walls onto a :class:`GridModel`.
+    """Interactive canvas for painting walls / gates onto a :class:`GridModel`.
 
-    Two tool modes:
+    Three tool modes:
         - ``"pencil"`` (default): left-drag paints walls, right-drag erases.
         - ``"fill"``            : left-click flood-fills region with walls,
                                   right-click flood-fills with empty.
+        - ``"gate"``            : left-drag paints current gate voltage,
+                                  right-drag erases it (back to 0 meV).
     """
 
     mask_changed = pyqtSignal()
 
     TOOL_PENCIL = "pencil"
     TOOL_FILL = "fill"
+    TOOL_GATE = "gate"
 
     def __init__(self, grid: GridModel, parent: QWidget | None = None):
         super().__init__(parent)
@@ -49,6 +58,18 @@ class DrawCanvas(QWidget):
         self._painting: bool | None = None   # True = paint wall, False = erase, None = idle
         self._tool: str = self.TOOL_PENCIL
         self._brush_size: int = 1            # side length in cells (odd >= 1)
+        self._gate_voltage_meV: float = 10.0 # current pen value for gate tool
+        # For overlay colour normalisation: remembered highest |V| ever painted,
+        # clamped to a sensible floor so faint gates are still visible.
+        self._gate_scale_meV: float = 10.0
+
+        # Cached low-res image of the board (one pixel per cell). Rebuilt only
+        # when the underlying mask / gate state changes. Cheap O(Nx*Ny) numpy
+        # work instead of a per-cell Python loop in paintEvent.
+        self._image_cache: QImage | None = None
+        self._image_dirty: bool = True
+        # Last cell touched during a drag, to skip redundant repaints.
+        self._last_cell: tuple[int, int] | None = None
 
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMouseTracking(False)
@@ -62,6 +83,8 @@ class DrawCanvas(QWidget):
 
     def set_grid(self, grid: GridModel) -> None:
         self._grid = grid
+        self._image_dirty = True
+        self._last_cell = None
         self.update()
         self.mask_changed.emit()
 
@@ -95,28 +118,96 @@ class DrawCanvas(QWidget):
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(EMPTY_COLOUR))
 
-        wall_colour = QColor(WALL_COLOUR)
-        for ix in range(self._grid.Nx):
-            for iy in range(self._grid.Ny):
-                if self._grid.mask[ix, iy]:
-                    x, y, w, h = self._cell_rect(ix, iy)
-                    painter.fillRect(x, y, w, h, wall_colour)
+        # Build / refresh the cached cell image (one source pixel per cell).
+        self._ensure_image_cache()
+        img = self._image_cache
+        if img is None or img.isNull():
+            painter.end()
+            return
 
-        # Grid lines (bounded to the board rect so centred board looks clean)
-        pen = QPen(QColor(GRID_LINE_COLOUR))
-        pen.setWidth(1)
-        painter.setPen(pen)
+        Nx, Ny = self._grid.Nx, self._grid.Ny
         s = self._cell_size()
         ox, oy = self._board_origin()
-        board_w = int(round(s * self._grid.Nx))
-        board_h = int(round(s * self._grid.Ny))
-        for ix in range(self._grid.Nx + 1):
-            x_px = int(round(ox + ix * s))
-            painter.drawLine(x_px, oy, x_px, oy + board_h)
-        for iy in range(self._grid.Ny + 1):
-            y_px = int(round(oy + iy * s))
-            painter.drawLine(ox, y_px, ox + board_w, y_px)
+        board_w = int(round(s * Nx))
+        board_h = int(round(s * Ny))
+
+        # Crisp scaling — we want hard pixel edges, not bilinear smoothing.
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
+        painter.drawImage(ox, oy, img.scaled(board_w, board_h))
+
+        # Grid lines: skip when cells are too small to make them useful.
+        if s >= _GRID_LINE_MIN_PX:
+            pen = QPen(QColor(GRID_LINE_COLOUR))
+            pen.setWidth(1)
+            painter.setPen(pen)
+            for ix in range(Nx + 1):
+                x_px = int(round(ox + ix * s))
+                painter.drawLine(x_px, oy, x_px, oy + board_h)
+            for iy in range(Ny + 1):
+                y_px = int(round(oy + iy * s))
+                painter.drawLine(ox, y_px, ox + board_w, y_px)
         painter.end()
+
+    # ------------------------------------------------------------ image cache
+    def _ensure_image_cache(self) -> None:
+        """Rebuild the cached cell-grid image if dirty or shape changed."""
+        Nx, Ny = self._grid.Nx, self._grid.Ny
+        if (
+            not self._image_dirty
+            and self._image_cache is not None
+            and self._image_cache.width() == Nx
+            and self._image_cache.height() == Ny
+        ):
+            return
+
+        self._image_cache = self._build_cell_image()
+        self._image_dirty = False
+
+    def _build_cell_image(self) -> QImage:
+        """Compose mask + gate overlay into an (Ny, Nx, 4) RGBA buffer and
+        return a QImage that owns its own copy of the bytes."""
+        Nx, Ny = self._grid.Nx, self._grid.Ny
+        mask = self._grid.mask          # (Nx, Ny) bool
+        gate = self._grid.gate_V        # (Nx, Ny) float64
+
+        # We want image row 0 at the TOP of the widget but iy=0 at the BOTTOM
+        # of physics-space, so flip rows after transposing.
+        mask_img = np.flipud(mask.T)    # (Ny, Nx)
+        gate_img = np.flipud(gate.T)    # (Ny, Nx)
+
+        # Background = white, opaque.
+        rgba = np.empty((Ny, Nx, 4), dtype=np.uint8)
+        rgba[..., 0] = 255
+        rgba[..., 1] = 255
+        rgba[..., 2] = 255
+        rgba[..., 3] = 255
+
+        # Gate overlay (vectorised). Skip the whole compute if no gate is set.
+        if gate_img.any():
+            scale = max(self._gate_scale_meV, 1e-12)
+            mag = np.minimum(np.abs(gate_img) / scale, 1.0)
+            # alpha = 40..200 where gate != 0, else 0.
+            alpha = np.where(gate_img != 0.0, 40.0 + 160.0 * mag, 0.0) / 255.0
+            inv = 1.0 - alpha
+            pos = gate_img > 0
+            # Red-ish (220, 40, 40) for barrier (V>0), blue-ish (40, 80, 220) for well.
+            fg_r = np.where(pos, 220.0, 40.0)
+            fg_g = np.where(pos, 40.0, 80.0)
+            fg_b = np.where(pos, 40.0, 220.0)
+            # Composite onto white background: bg*(1-a) + fg*a.
+            rgba[..., 0] = np.clip(255.0 * inv + fg_r * alpha, 0, 255).astype(np.uint8)
+            rgba[..., 1] = np.clip(255.0 * inv + fg_g * alpha, 0, 255).astype(np.uint8)
+            rgba[..., 2] = np.clip(255.0 * inv + fg_b * alpha, 0, 255).astype(np.uint8)
+
+        # Walls: opaque black, win over gate.
+        if mask_img.any():
+            rgba[mask_img] = (0, 0, 0, 255)
+
+        # Make contiguous and hand a *copy* to QImage so we don't have to keep
+        # the numpy buffer alive ourselves.
+        rgba = np.ascontiguousarray(rgba)
+        img = QImage(rgba.data, Nx, Ny, 4 * Nx, QImage.Format_RGBA8888)
+        return img.copy()
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -150,30 +241,65 @@ class DrawCanvas(QWidget):
             cell = self._widget_to_cell(event.x(), event.y())
             if cell is not None:
                 if self._grid.flood_fill(cell[0], cell[1], target) > 0:
+                    self._image_dirty = True
                     self.mask_changed.emit()
                     self.update()
             return
 
-        # Pencil tool: start a drag
+        # Pencil or gate tool: start a drag
         self._painting = target
+        self._last_cell = None
         self._apply_at(event.x(), event.y())
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if self._tool == self.TOOL_PENCIL and self._painting is not None:
+        if self._tool in (self.TOOL_PENCIL, self.TOOL_GATE) and self._painting is not None:
             self._apply_at(event.x(), event.y())
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         self._painting = None
+        self._last_cell = None
 
     def _apply_at(self, x: int, y: int) -> None:
         cell = self._widget_to_cell(x, y)
         if cell is None:
             return
+        # Skip work when a fast mouse hasn't crossed a cell boundary — Qt
+        # delivers many move events per pixel and a full repaint per event
+        # is what makes large grids feel laggy.
+        if cell == self._last_cell:
+            return
+        self._last_cell = cell
         ix, iy = cell
+        if self._tool == self.TOOL_GATE:
+            voltage = self._gate_voltage_meV if self._painting else 0.0
+            if self._paint_gate_brush(ix, iy, voltage):
+                self._bump_gate_scale(voltage)
+                self._image_dirty = True
+                self.mask_changed.emit()
+                self.update()
+            return
+        # Pencil tool
         target = bool(self._painting)
         if self._paint_brush(ix, iy, target):
+            self._image_dirty = True
             self.mask_changed.emit()
             self.update()
+
+    def _paint_gate_brush(self, ix: int, iy: int, voltage_meV: float) -> bool:
+        """Paint a brush-sized square of gate voltage at (ix, iy). Returns True
+        if any cell's value changed."""
+        changed = self._grid.paint_gate_brush(
+            ix, iy, float(voltage_meV), size=self._brush_size
+        )
+        return changed > 0
+
+    def _bump_gate_scale(self, voltage_meV: float) -> None:
+        """Keep the overlay colour-scale at least as big as the biggest value
+        the user has painted, so the faintest gates never saturate."""
+        new_scale = max(self._gate_scale_meV, abs(float(voltage_meV)))
+        if new_scale != self._gate_scale_meV:
+            self._gate_scale_meV = new_scale
+            self._image_dirty = True
 
     def _paint_brush(self, ix: int, iy: int, target: bool) -> bool:
         """Paint an (brush_size x brush_size) square centred on (ix, iy).
@@ -200,26 +326,41 @@ class DrawCanvas(QWidget):
     # --------------------------------------------------------------- utilities
     def clear_mask(self) -> None:
         self._grid.clear()
+        self._image_dirty = True
         self.mask_changed.emit()
         self.update()
 
     def invert_mask(self) -> None:
         self._grid.invert()
+        self._image_dirty = True
         self.mask_changed.emit()
         self.update()
 
     def fill_exterior(self) -> None:
         """One-shot: blacken every empty region connected to the grid boundary."""
         if self._grid.fill_exterior(target=True) > 0:
+            self._image_dirty = True
             self.mask_changed.emit()
             self.update()
 
+    def clear_gate(self) -> None:
+        """Zero out every pixel's gate voltage."""
+        self._grid.clear_gate()
+        self._image_dirty = True
+        self.mask_changed.emit()
+        self.update()
+
     def set_tool(self, tool: str) -> None:
-        if tool not in (self.TOOL_PENCIL, self.TOOL_FILL):
+        if tool not in (self.TOOL_PENCIL, self.TOOL_FILL, self.TOOL_GATE):
             raise ValueError(f"unknown tool {tool!r}")
         self._tool = tool
         self._painting = None
-        self.setCursor(Qt.PointingHandCursor if tool == self.TOOL_FILL else Qt.ArrowCursor)
+        if tool == self.TOOL_FILL:
+            self.setCursor(Qt.PointingHandCursor)
+        elif tool == self.TOOL_GATE:
+            self.setCursor(Qt.CrossCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
 
     def tool(self) -> str:
         return self._tool
@@ -233,3 +374,11 @@ class DrawCanvas(QWidget):
 
     def brush_size(self) -> int:
         return self._brush_size
+
+    def set_gate_voltage(self, voltage_meV: float) -> None:
+        """Set the voltage that the gate tool will paint (meV)."""
+        self._gate_voltage_meV = float(voltage_meV)
+        self._bump_gate_scale(voltage_meV)
+
+    def gate_voltage(self) -> float:
+        return self._gate_voltage_meV
